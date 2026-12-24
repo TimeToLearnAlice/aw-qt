@@ -1,7 +1,6 @@
 import logging
 import os
 import tempfile
-import threading
 from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -10,7 +9,13 @@ import tomlkit
 from aw_core import dirs
 from aw_core.config import load_config_toml
 
-from .profile import DEFAULT_PROFILE, ENV_VAR, TESTING_PROFILE, is_testing
+from .profile import (
+    DEFAULT_PROFILE,
+    ENV_VAR,
+    TESTING_PROFILE,
+    _spawn_env_lock,
+    is_testing,
+)
 from .wayland import WAYLAND_WATCHERS, _WAYLAND_REPLACED_MODULES, _is_wayland
 
 logger = logging.getLogger(__name__)
@@ -35,8 +40,8 @@ autostart_on_first_run = false
 # wrong profile and point `aw-sync` at another instance
 # (ActivityWatch/aw-qt#144). Every temporary mutation and every environment
 # snapshot therefore share one lock, making a snapshot wholly-before or
-# wholly-after a mutation, never during one.
-_spawn_env_lock = threading.RLock()
+# wholly-after a mutation, never during one. The lock lives in ``profile`` so
+# ``autostart`` can share it without importing ``aw_core``.
 
 
 def child_environment() -> Dict[str, str]:
@@ -99,9 +104,15 @@ def _is_named_profile(profile: str) -> bool:
 
 
 def _shared_root_config_dir(module: str) -> str:
-    """Config dir under the bare ``activitywatch/`` root, ignoring AW_PROFILE."""
+    """Config dir under the bare ``activitywatch/`` root, ignoring AW_PROFILE.
+
+    Only used to look for pre-isolation files, so it must not create the dir:
+    aw-core's ``get_config_dir`` does, and a named profile (e.g. the Research
+    Edition) would otherwise leave an empty ``activitywatch/`` tree behind.
+    """
+    get_config_dir = getattr(dirs.get_config_dir, "__wrapped__", dirs.get_config_dir)
     with _with_profile_env(DEFAULT_PROFILE):
-        return dirs.get_config_dir(module)
+        return get_config_dir(module)
 
 
 def _read_toml_port(path: str) -> Optional[int]:
@@ -112,6 +123,19 @@ def _read_toml_port(path: str) -> Optional[int]:
             config = tomlkit.parse(f.read())
         if "port" in config:
             return int(str(config["port"]))
+    except Exception as e:
+        logger.warning("Failed to read %s: %s", path, e)
+    return None
+
+
+def _read_toml_address(path: str) -> Optional[str]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as f:
+            config = tomlkit.parse(f.read())
+        if "address" in config:
+            return str(config["address"])
     except Exception as e:
         logger.warning("Failed to read %s: %s", path, e)
     return None
@@ -136,6 +160,21 @@ def _read_section_port(path: str, section: str) -> Optional[int]:
         # A malformed port must not crash startup; fall back like
         # _read_toml_port does for the Rust config.
         logger.warning("Invalid port in [%s] of %s: %s", section, path, e)
+    return None
+
+
+def _read_section_host(path: str, section: str) -> Optional[str]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as f:
+            config = tomlkit.parse(f.read())
+    except Exception as e:
+        logger.warning("Failed to read %s: %s", path, e)
+        return None
+    section_data = config.get(section, {})
+    if "host" in section_data:
+        return str(section_data["host"])
     return None
 
 
@@ -182,6 +221,26 @@ def _read_server_rust_port(profile: str) -> Optional[int]:
             return port
     if _is_named_profile(profile):
         return _read_toml_port(
+            os.path.join(
+                _shared_root_config_dir("aw-server-rust"), f"config-{profile}.toml"
+            )
+        )
+    return None
+
+
+def _read_server_rust_host(profile: str) -> Optional[str]:
+    """Read the bind address from aw-server-rust config, None if not set."""
+    with _with_profile_env(profile):
+        config_dir = dirs.get_config_dir("aw-server-rust")
+        if _using_legacy_testing_root():
+            return _read_toml_address(
+                os.path.join(config_dir, f"config-{TESTING_PROFILE}.toml")
+            )
+        host = _read_toml_address(os.path.join(config_dir, "config.toml"))
+        if host is not None:
+            return host
+    if _is_named_profile(profile):
+        return _read_toml_address(
             os.path.join(
                 _shared_root_config_dir("aw-server-rust"), f"config-{profile}.toml"
             )
@@ -253,6 +312,23 @@ def _read_aw_server_port(profile: str) -> Optional[int]:
             _shared_root_config_dir("aw-server"), "aw-server.toml"
         )
         return _read_section_port(shared_path, f"server-{profile}")
+    return None
+
+
+def _read_aw_server_host(profile: str) -> Optional[str]:
+    """Read the bind host from aw-server (Python) config, None if not set."""
+    with _with_profile_env(profile):
+        config_path = os.path.join(dirs.get_config_dir("aw-server"), "aw-server.toml")
+        if _using_legacy_testing_root():
+            return _read_section_host(config_path, f"server-{TESTING_PROFILE}")
+        host = _read_section_host(config_path, "server")
+        if host is not None:
+            return host
+    if _is_named_profile(profile):
+        shared_path = os.path.join(
+            _shared_root_config_dir("aw-server"), "aw-server.toml"
+        )
+        return _read_section_host(shared_path, f"server-{profile}")
     return None
 
 
