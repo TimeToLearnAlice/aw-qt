@@ -66,3 +66,23 @@ def test_module_restarts_after_the_output_was_closed(tmp_path, kind):
     )
 
     assert result.returncode == 0
+
+
+HEALTHY = """
+import os
+import pty
+import sys
+
+from aw_qt.output import ensure_output_streams
+
+reader, writer = pty.openpty()
+os.dup2(writer, 1)
+os.dup2(writer, 2)
+ensure_output_streams()
+sys.exit(0 if os.isatty(1) and os.isatty(2) else 3)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX file descriptors")
+def test_a_terminal_that_is_open_stays_the_output():
+    assert subprocess.run([sys.executable, "-c", HEALTHY], timeout=30).returncode == 0
