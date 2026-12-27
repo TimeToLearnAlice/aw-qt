@@ -18,7 +18,9 @@ def ensure_output_streams() -> None:
                 poller = select.poll()
                 # A zero event mask still reports errors and hangups.
                 poller.register(fd, 0)
-                unusable = bool(poller.poll(0))
+                # macOS can answer POLLNVAL for devices that work, so ask for these two.
+                broken = select.POLLERR | select.POLLHUP
+                unusable = any(event & broken for _, event in poller.poll(0))
         except OSError:
             unusable = True
         if not unusable:
